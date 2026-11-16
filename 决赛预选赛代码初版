@@ -1,0 +1,313 @@
+#include "main.h"
+#include "math.h"
+
+#define SERVO_CENTER        660     // 舵机中位
+#define DEAD_ZONE           80      // 80以内不打弯
+#define TURN_SPEED_ZONE     300     // 300以上进入弯道高Kp区
+#define BASE_SPEED          3000    // 直道/冲坡基础速度
+#define MIN_SPEED           1000    // 弯道最低速度
+#define LOSE_SPEED          1000    // 丢线救车速度
+#define SPEED_ACC_STEP      60      // 每20ms最多允许加速60（防连续弯过零点飙车）
+
+// ================= 长直道入弯短时反接刹车参数 =================
+#define BRAKE_SPEED_TH      2200    // 当前速度高于此值才触发入弯刹车
+#define BRAKE_ERR_TH        220     // 入弯误差超过此值触发刹车
+#define BRAKE_TICKS         4       // 刹车持续时间：4 * 20ms = 80ms（不够改5~6，太狠改2~3）
+#define BRAKE_PWM           3000    // 反接制动力度（2500~4000可调）
+
+#define USE_FIXED_SPEED     0       // 0=动态调速；1=固定速度调试用
+#define FIXED_SPEED         1800    // USE_FIXED_SPEED=1 时使用
+
+volatile int g_servo_pwm = SERVO_CENTER;
+volatile unsigned int g_tick_20ms = 0;
+
+float L_filtered = 0.0;
+float R_filtered = 0.0;
+
+int L_val = 0;
+int R_val = 0;
+int Error = 0;
+float P_out = 0;
+float D_out = 0;
+float I_out = 0;
+char str[50];
+
+// ================= PID 参数 =================
+float Kp_straight = 0.06; 
+float Kp_turn     = 0.32;
+float Ki = 0.0;          
+float Kd = 0.35;         
+
+float I_Sum = 0.0;
+int Last_Error = 0;
+int Last_Dir = 0;           // 记录丢线前的偏向：1 或 -1
+
+float Error_f = 0.0;
+float Last_Error_20ms = 0.0; 
+
+void Car_Forward(int Input_PWM);
+void Car_Brake(int Brake_PWM);
+extern void LCD_CLS(void);
+
+void Car_Stop(void)
+{
+    g_servo_pwm = SERVO_CENTER;
+
+    PWM_SET_Duty(PWMB_CH1_P74, SERVO_CENTER);
+
+    PWM_SET_Duty(PWMA_CH1P_P60, 10000);
+    PWM_SET_Duty(PWMA_CH2P_P62, 10000);
+    PWM_SET_Duty(PWMA_CH3P_P64, 10000);
+    PWM_SET_Duty(PWMA_CH4P_P66, 10000);
+}
+
+void main(void)
+{
+    int calc_pwm = SERVO_CENTER;
+    int target_speed = BASE_SPEED;
+    int speed = BASE_SPEED;
+    int raw_error = 0;
+    int abs_err = 0;
+    int eff_err = 0;
+    int lose_flag = 0;
+    int adc_l = 0;
+    int adc_r = 0;
+    unsigned int lcd_cnt = 0;
+    float error_float;
+
+    unsigned int now_tick = 0;
+    unsigned int last_d_tick = 0;
+
+    int brake_ticks = 0;    // 剩余刹车时间（单位：20ms）
+    int brake_armed = 1;    // 1=允许触发下一次入弯刹车
+
+    Board_Init();
+    LCD_Init();
+    LCD_CLS();             
+
+    PWM_Init(PWMB_CH1_P74, 50, SERVO_CENTER);
+    PWM_Init(PWMA_CH1P_P60, 10000, 0);
+    PWM_Init(PWMA_CH2P_P62, 10000, 0);
+    PWM_Init(PWMA_CH3P_P64, 10000, 0);
+    PWM_Init(PWMA_CH4P_P66, 10000, 0);
+
+    ADC_Init(ADC_P05, ADC_SPEED_2X16T);
+    ADC_Init(ADC_P16, ADC_SPEED_2X16T);
+
+    L_filtered = ADC_Read_Once(ADC_P05, ADC_12BIT);
+    R_filtered = ADC_Read_Once(ADC_P16, ADC_12BIT);
+
+    PIT_Timer_Ms(TIM0, 20);
+    last_d_tick = g_tick_20ms;
+
+    while(1)
+    {
+        now_tick = g_tick_20ms;
+
+        adc_l = ADC_Read_Once(ADC_P05, ADC_12BIT);
+        adc_r = ADC_Read_Once(ADC_P16, ADC_12BIT);
+
+        L_filtered = (L_filtered * 0.85) + ((float)adc_l * 0.15);
+        R_filtered = (R_filtered * 0.85) + ((float)adc_r * 0.15);
+
+        L_val = (int)L_filtered;
+        R_val = (int)R_filtered;
+
+        // 两路都极小，停车
+        if (L_val < 20 && R_val < 20)
+        {
+            Car_Stop();
+
+            Error = 0;
+            raw_error = 0;
+            Error_f = 0.0;
+            Last_Error = 0;
+            Last_Error_20ms = 0.0;
+            D_out = 0.0;
+            I_Sum = 0.0;
+            Last_Dir = 0;
+            speed = 0;
+            brake_ticks = 0;
+            brake_armed = 1;
+
+            if (++lcd_cnt >= 60)
+            {
+                lcd_cnt = 0;
+                sprintf(str, "STOP L:%d R:%d    ", L_val, R_val);
+                LCD_P6x8Str(0, 0, str);
+            }
+
+            continue;
+        }
+
+        // 两路都小于50，弯中丢线
+        lose_flag = (L_val < 50 && R_val < 50);
+
+        if (lose_flag)
+        {
+            // 丢线保持弯前方向继续拐，绝不回正冲出去
+            if (Last_Dir > 0)      raw_error = 900;
+            else if (Last_Dir < 0) raw_error = -900;
+            else                   raw_error = 0;
+        }
+        else
+        {
+            error_float = (float)(L_val - R_val) / (float)(L_val + R_val + 0.001);
+            raw_error = (int)(error_float * 1000.0);
+
+            if (raw_error > 150)       Last_Dir = 1;
+            else if (raw_error < -150) Last_Dir = -1;
+        }
+
+        Error_f = (Error_f * 0.7) + ((float)raw_error * 0.3);
+        Error = (int)Error_f;
+        abs_err = (Error >= 0) ? Error : -Error;
+
+        // ================= 连续无跳变死区 + 分段P =================
+        if (abs_err <= DEAD_ZONE)
+        {
+            eff_err = 0;
+            P_out = 0.0;
+        }
+        else if (abs_err <= TURN_SPEED_ZONE)
+        {
+            eff_err = (Error > 0) ? (Error - DEAD_ZONE) : (Error + DEAD_ZONE);
+            P_out = Kp_straight * (float)eff_err;
+        }
+        else
+        {
+            eff_err = (Error > 0) ? (Error - DEAD_ZONE) : (Error + DEAD_ZONE);
+
+            if (Error > 0)
+            {
+                P_out = Kp_straight * (float)(TURN_SPEED_ZONE - DEAD_ZONE)
+                      + Kp_turn * (float)(Error - TURN_SPEED_ZONE);
+            }
+            else
+            {
+                P_out = -Kp_straight * (float)(TURN_SPEED_ZONE - DEAD_ZONE)
+                      + Kp_turn * (float)(Error + TURN_SPEED_ZONE);
+            }
+        }
+
+        if (abs_err <= DEAD_ZONE)
+        {
+            calc_pwm = SERVO_CENTER;
+        }
+        else
+        {
+            calc_pwm = SERVO_CENTER + (int)(P_out + D_out);
+        }
+
+        if (calc_pwm > 1110) calc_pwm = 1110;
+        if (calc_pwm < 210)  calc_pwm = 210;
+
+        g_servo_pwm = calc_pwm;
+
+        // ================= 目标速度计算 =================
+#if USE_FIXED_SPEED
+        target_speed = lose_flag ? LOSE_SPEED : FIXED_SPEED;
+#else
+        if (lose_flag)
+        {
+            target_speed = LOSE_SPEED;
+        }
+        else
+        {
+            // 4.0系数让入弯更果断降速，最低限幅1000
+            target_speed = BASE_SPEED - (int)(4.0 * fabs(Error_f));
+            if (target_speed < MIN_SPEED) target_speed = MIN_SPEED;
+        }
+
+        // 高速直道刚入弯：触发一次短时反接刹车，卸掉长直道惯性
+        if (brake_armed && speed > BRAKE_SPEED_TH && abs_err > BRAKE_ERR_TH)
+        {
+            brake_ticks = BRAKE_TICKS;
+            brake_armed = 0;
+            speed = MIN_SPEED;
+        }
+
+        // 回到直道且速度恢复后，重新允许下一次入弯刹车
+        if (abs_err <= DEAD_ZONE && speed > 2400)
+        {
+            brake_armed = 1;
+        }
+#endif
+
+        // 快降慢升：需要减速时0延迟直接降
+        if (target_speed < speed)
+        {
+            speed = target_speed;
+        }
+
+        // 每到 20ms 更新一次真实微分 D_out、递减刹车计数、缓慢加速
+        if (now_tick != last_d_tick)
+        {
+            last_d_tick = now_tick;
+            D_out = Kd * (Error_f - Last_Error_20ms);
+            Last_Error_20ms = Error_f;
+
+            if (brake_ticks > 0)
+            {
+                brake_ticks--;
+            }
+            else if (speed < target_speed)
+            {
+                speed += SPEED_ACC_STEP;
+                if (speed > target_speed) speed = target_speed;
+            }
+        }
+
+        // 电机输出：刹车期间反接制动，结束后正常前进
+        if (brake_ticks > 0)
+        {
+            Car_Brake(BRAKE_PWM);
+        }
+        else
+        {
+            Car_Forward(speed);
+        }
+
+        Last_Error = Error;
+
+        if (++lcd_cnt >= 60)
+        {
+            lcd_cnt = 0;
+
+            sprintf(str, "L:%d R:%d    ", L_val, R_val);
+            LCD_P6x8Str(0, 0, str);
+
+            sprintf(str, "E:%d Ef:%d    ", Error, (int)Error_f);
+            LCD_P6x8Str(0, 2, str);
+
+            sprintf(str, "Pwm:%d Sp:%d   ", g_servo_pwm, speed);
+            LCD_P6x8Str(0, 4, str);
+        }
+    }
+}
+
+void Car_Forward(int Input_PWM)
+{
+    PWM_SET_Duty(PWMA_CH1P_P60, 10000 - Input_PWM);
+    PWM_SET_Duty(PWMA_CH2P_P62, 10000);
+    PWM_SET_Duty(PWMA_CH3P_P64, 10000);
+    PWM_SET_Duty(PWMA_CH4P_P66, 10000 - Input_PWM);
+}
+
+void Car_Brake(int Brake_PWM)
+{
+    PWM_SET_Duty(PWMA_CH1P_P60, 10000);
+    PWM_SET_Duty(PWMA_CH2P_P62, 10000 - Brake_PWM);
+    PWM_SET_Duty(PWMA_CH3P_P64, 10000 - Brake_PWM);
+    PWM_SET_Duty(PWMA_CH4P_P66, 10000);
+}
+
+// 定时中断部分：只增加 20ms tick 计数并更新舵机
+void TIM0_ISR(void) interrupt TMR0_VECTOR
+{
+    PIT_Timer_Clear(TIM0);
+
+    g_tick_20ms++;
+
+    PWM_SET_Duty(PWMB_CH1_P74, g_servo_pwm);
+}
